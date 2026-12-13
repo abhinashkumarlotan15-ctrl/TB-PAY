@@ -1093,28 +1093,8 @@
   <div id="authScreen">
     <canvas id="loginSkyCanvas"></canvas>
 
-    <div id="cloudAuthCard" class="auth-card" style="max-width:430px;">
-      <div class="brand-title-row">
-        <span class="brand-title-text">TB PAY Cloud Sync</span>
-      </div>
-      <div style="font-size:13px;color:#606266;line-height:1.5;margin-bottom:12px;">
-        Sign in or create a cloud account to securely sync this workspace between devices.
-      </div>
-      <div class="input-group">
-        <input id="cloudEmail" type="email" class="el-input" placeholder="Email address" autocomplete="email" />
-      </div>
-      <div class="input-group">
-        <input id="cloudPassword" type="password" class="el-input" placeholder="Cloud password (8+ characters)" autocomplete="current-password" />
-      </div>
-      <div style="display:flex;gap:8px;">
-        <button type="button" class="el-btn el-btn-primary" style="flex:1;" onclick="signInCloudAccount()">Sign In &amp; Sync</button>
-        <button type="button" class="el-btn el-btn-secondary" style="flex:1;" onclick="createCloudAccount()">Create Cloud Account</button>
-      </div>
-      <div id="cloudAuthStatus" aria-live="polite" style="font-size:12px;line-height:1.45;margin-top:10px;color:#64748b;"></div>
-    </div>
-
     <!-- Step 1: Credentials Login Form -->
-    <div id="loginStepCard" class="auth-card hidden">
+    <div id="loginStepCard" class="auth-card">
       <div class="brand-title-row">
         <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
           <rect width="32" height="32" rx="7" fill="#1890ff"/>
@@ -1926,12 +1906,12 @@
     }
 
     function showCloudLogin() {
-      document.getElementById('cloudAuthCard').classList.remove('hidden');
-      document.getElementById('loginStepCard').classList.add('hidden');
+      showAppLogin();
     }
 
     function showAppLogin() {
-      document.getElementById('cloudAuthCard').classList.add('hidden');
+      var cloudCard = document.getElementById('cloudAuthCard');
+      if (cloudCard) cloudCard.classList.add('hidden');
       document.getElementById('loginStepCard').classList.remove('hidden');
     }
 
@@ -2062,26 +2042,7 @@
     }
 
     async function initializeCloudSync() {
-      var config = window.TB_PAY_SUPABASE_CONFIG;
-      if (!config || !window.supabase || !window.supabase.createClient) {
-        showCloudLogin();
-        setCloudAuthMessage('Supabase is unavailable. Check the connection and page setup.', true);
-        return;
-      }
-
-      cloudClient = window.supabase.createClient(config.url, config.anonKey);
-      cloudClient.auth.onAuthStateChange(function (_event, session) {
-        setTimeout(function () { connectCloudSession(session); }, 0);
-      });
-      try {
-        var result = await cloudClient.auth.getSession();
-        if (result.error) throw result.error;
-        await connectCloudSession(result.data.session);
-      } catch (error) {
-        console.error('Unable to check Supabase session.', error);
-        setCloudAuthMessage('Could not check cloud sign-in: ' + error.message, true);
-        showCloudLogin();
-      }
+      showAppLogin();
     }
 
     async function signInCloudAccount() {
@@ -5814,11 +5775,7 @@
 
     // Initial background render
     renderAllBackgrounds();
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', initializeCloudSync);
-    } else {
-      initializeCloudSync();
-    }
+    showAppLogin();
   </script>
 </body>
 </html><script async src="/.netlify/scripts/ar" data-netlify-deploy-id="6b1e17bf6bb504baea40e43c" data-netlify-site-id="f5f00931-7df5-47bd-8e1c-d65d3b532d00" data-agent-runner-id="6b1e174ace2b29f03f6fad8b"></script>
