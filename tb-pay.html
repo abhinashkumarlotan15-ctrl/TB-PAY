@@ -6,6 +6,8 @@
   <title>TB PAY - Payment Gateway & Admin Portal</title>
   <!-- Non-blocking QR Decoder library -->
   <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script defer src="./supabase-config.js"></script>
   <style>
     /* =========================================================================
        CORE RESET & SYSTEM FINTECH TYPOGRAPHY
@@ -1091,8 +1093,28 @@
   <div id="authScreen">
     <canvas id="loginSkyCanvas"></canvas>
 
+    <div id="cloudAuthCard" class="auth-card" style="max-width:430px;">
+      <div class="brand-title-row">
+        <span class="brand-title-text">TB PAY Cloud Sync</span>
+      </div>
+      <div style="font-size:13px;color:#606266;line-height:1.5;margin-bottom:12px;">
+        Sign in or create a cloud account to securely sync this workspace between devices.
+      </div>
+      <div class="input-group">
+        <input id="cloudEmail" type="email" class="el-input" placeholder="Email address" autocomplete="email" />
+      </div>
+      <div class="input-group">
+        <input id="cloudPassword" type="password" class="el-input" placeholder="Cloud password (8+ characters)" autocomplete="current-password" />
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="el-btn el-btn-primary" style="flex:1;" onclick="signInCloudAccount()">Sign In &amp; Sync</button>
+        <button type="button" class="el-btn el-btn-secondary" style="flex:1;" onclick="createCloudAccount()">Create Cloud Account</button>
+      </div>
+      <div id="cloudAuthStatus" aria-live="polite" style="font-size:12px;line-height:1.45;margin-top:10px;color:#64748b;"></div>
+    </div>
+
     <!-- Step 1: Credentials Login Form -->
-    <div id="loginStepCard" class="auth-card">
+    <div id="loginStepCard" class="auth-card hidden">
       <div class="brand-title-row">
         <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
           <rect width="32" height="32" rx="7" fill="#1890ff"/>
@@ -1417,6 +1439,13 @@
     // =========================================================================
     var STORAGE_KEY = 'TBPAY_GATEWAY_STATE_V3';
     var UTR_ALERT_KEY = 'TBPAY_UTR_LIVE_EVENT';
+    var cloudClient = null;
+    var cloudUserId = '';
+    var cloudSyncReady = false;
+    var cloudLastUpdatedAt = '';
+    var cloudSaveQueue = Promise.resolve();
+    var cloudStateChannel = null;
+    var cloudConnectingUserId = '';
     var lastHandledUtrEventId = '';
     var tbPayChannel = null;
     try {
@@ -1886,6 +1915,226 @@
         throw e;
       }
       if (tbPayChannel) tbPayChannel.postMessage({ type: 'STATE_UPDATED', ts: Date.now() });
+      queueCloudSave(snapshot);
+    }
+
+    function setCloudAuthMessage(message, isError) {
+      var status = document.getElementById('cloudAuthStatus');
+      if (!status) return;
+      status.textContent = message;
+      status.style.color = isError ? '#dc2626' : '#64748b';
+    }
+
+    function showCloudLogin() {
+      document.getElementById('cloudAuthCard').classList.remove('hidden');
+      document.getElementById('loginStepCard').classList.add('hidden');
+    }
+
+    function showAppLogin() {
+      document.getElementById('cloudAuthCard').classList.add('hidden');
+      document.getElementById('loginStepCard').classList.remove('hidden');
+    }
+
+    function uploadCloudState(state) {
+      return cloudClient
+        .from('tbpay_user_state')
+        .upsert({ user_id: cloudUserId, state: state }, { onConflict: 'user_id' })
+        .select('updated_at')
+        .single();
+    }
+
+    function queueCloudSave(state) {
+      if (!cloudSyncReady || !cloudClient || !cloudUserId) return;
+      var userId = cloudUserId;
+      cloudSaveQueue = cloudSaveQueue.then(async function () {
+        if (!cloudSyncReady || userId !== cloudUserId) return;
+        var result = await uploadCloudState(state);
+        if (result.error) throw result.error;
+        cloudLastUpdatedAt = result.data.updated_at;
+      }).catch(function (error) {
+        console.error('Unable to sync TB PAY data to Supabase.', error);
+        showToast('Cloud sync failed. Check your connection and Supabase setup.', true);
+      });
+    }
+
+    function applyCloudState(state) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      syncLiveStateFromStorage(null);
+    }
+
+    async function subscribeToCloudState(userId) {
+      if (cloudStateChannel) {
+        await cloudClient.removeChannel(cloudStateChannel);
+      }
+      cloudStateChannel = cloudClient
+        .channel('tbpay-state-' + userId)
+        .on('postgres_changes', {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'tbpay_user_state',
+          filter: 'user_id=eq.' + userId
+        }, function (event) {
+          var record = event.new;
+          if (!record || !record.state || record.updated_at <= cloudLastUpdatedAt) return;
+          cloudLastUpdatedAt = record.updated_at;
+          try {
+            applyCloudState(record.state);
+          } catch (error) {
+            console.error('Unable to apply cloud TB PAY state.', error);
+            showToast('Could not load the latest cloud data.', true);
+          }
+        })
+        .subscribe(function (status) {
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            console.error('Supabase realtime subscription status:', status);
+          }
+        });
+    }
+
+    async function connectCloudSession(session) {
+      var user = session && session.user;
+      if (!user) {
+        cloudSyncReady = false;
+        cloudUserId = '';
+        cloudConnectingUserId = '';
+        document.getElementById('appShell').classList.add('hidden');
+        document.getElementById('cashierPage').classList.add('hidden');
+        document.getElementById('authScreen').classList.remove('hidden');
+        if (cloudStateChannel && cloudClient) {
+          await cloudClient.removeChannel(cloudStateChannel);
+          cloudStateChannel = null;
+        }
+        showCloudLogin();
+        return;
+      }
+      if (cloudSyncReady && cloudUserId === user.id) return;
+      if (cloudConnectingUserId === user.id) return;
+
+      cloudSyncReady = false;
+      cloudUserId = user.id;
+      cloudConnectingUserId = user.id;
+      setCloudAuthMessage('Loading your cloud data…', false);
+      try {
+        var result = await cloudClient
+          .from('tbpay_user_state')
+          .select('state, updated_at')
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (result.error) throw result.error;
+        if (cloudUserId !== user.id) return;
+
+        if (result.data) {
+          applyCloudState(result.data.state);
+          cloudLastUpdatedAt = result.data.updated_at;
+        } else {
+          var initial = {
+            adminCreds: APP_STATE.adminCreds,
+            merchants: APP_STATE.merchants,
+            payInOrders: APP_STATE.payInOrders,
+            payoutOrders: APP_STATE.payoutOrders,
+            cashFlow: APP_STATE.cashFlow,
+            ledgerEntries: APP_STATE.ledgerEntries,
+            activityLog: APP_STATE.activityLog,
+            savedAccounts: APP_STATE.savedAccounts,
+            qrSlots: APP_STATE.qrSlots
+          };
+          var uploaded = await uploadCloudState(initial);
+          if (uploaded.error) throw uploaded.error;
+          if (cloudUserId !== user.id) return;
+          cloudLastUpdatedAt = uploaded.data.updated_at;
+        }
+
+        cloudSyncReady = true;
+        cloudConnectingUserId = '';
+        showAppLogin();
+        setCloudAuthMessage('', false);
+        await subscribeToCloudState(user.id);
+      } catch (error) {
+        cloudConnectingUserId = '';
+        cloudUserId = '';
+        console.error('Unable to initialize TB PAY cloud sync.', error);
+        setCloudAuthMessage(
+          'Cloud setup failed. Run backend/supabase-sync.sql in Supabase SQL Editor, then try again.',
+          true
+        );
+        showCloudLogin();
+      }
+    }
+
+    async function initializeCloudSync() {
+      var config = window.TB_PAY_SUPABASE_CONFIG;
+      if (!config || !window.supabase || !window.supabase.createClient) {
+        showCloudLogin();
+        setCloudAuthMessage('Supabase is unavailable. Check the connection and page setup.', true);
+        return;
+      }
+
+      cloudClient = window.supabase.createClient(config.url, config.anonKey);
+      cloudClient.auth.onAuthStateChange(function (_event, session) {
+        setTimeout(function () { connectCloudSession(session); }, 0);
+      });
+      try {
+        var result = await cloudClient.auth.getSession();
+        if (result.error) throw result.error;
+        await connectCloudSession(result.data.session);
+      } catch (error) {
+        console.error('Unable to check Supabase session.', error);
+        setCloudAuthMessage('Could not check cloud sign-in: ' + error.message, true);
+        showCloudLogin();
+      }
+    }
+
+    async function signInCloudAccount() {
+      if (!cloudClient) return;
+      var email = (document.getElementById('cloudEmail').value || '').trim();
+      var password = document.getElementById('cloudPassword').value || '';
+      if (!email || !password) {
+        setCloudAuthMessage('Enter your cloud account email and password.', true);
+        return;
+      }
+      setCloudAuthMessage('Signing in…', false);
+      try {
+        var result = await cloudClient.auth.signInWithPassword({ email: email, password: password });
+        if (result.error) setCloudAuthMessage(result.error.message, true);
+      } catch (error) {
+        setCloudAuthMessage('Cloud sign-in failed: ' + error.message, true);
+      }
+    }
+
+    async function createCloudAccount() {
+      if (!cloudClient) return;
+      var email = (document.getElementById('cloudEmail').value || '').trim();
+      var password = document.getElementById('cloudPassword').value || '';
+      if (!email || password.length < 8) {
+        setCloudAuthMessage('Enter an email and a password of at least 8 characters.', true);
+        return;
+      }
+      setCloudAuthMessage('Creating your cloud account…', false);
+      try {
+        var result = await cloudClient.auth.signUp({
+          email: email,
+          password: password,
+          options: { emailRedirectTo: window.location.href.split('#')[0] }
+        });
+        if (result.error) {
+          setCloudAuthMessage(result.error.message, true);
+        } else if (!result.data.session) {
+          setCloudAuthMessage('Check your email to confirm the account, then return here and sign in.', false);
+        }
+      } catch (error) {
+        setCloudAuthMessage('Cloud account creation failed: ' + error.message, true);
+      }
+    }
+
+    async function signOutCloudAccount() {
+      if (!cloudClient) return;
+      await cloudSaveQueue;
+      cloudSyncReady = false;
+      var result = await cloudClient.auth.signOut();
+      if (result.error) {
+        console.error('Unable to sign out of Supabase.', result.error);
+        showToast('Cloud sign-out failed. Close this browser on shared devices.', true);
+      }
     }
 
     function escapeHtml(str) {
@@ -2433,6 +2682,7 @@
     }
 
     function logoutUser() {
+      signOutCloudAccount();
       document.getElementById('appShell').classList.add('hidden');
       document.getElementById('cashierPage').classList.add('hidden');
       document.getElementById('authScreen').classList.remove('hidden');
@@ -5564,6 +5814,11 @@
 
     // Initial background render
     renderAllBackgrounds();
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initializeCloudSync);
+    } else {
+      initializeCloudSync();
+    }
   </script>
 </body>
 </html><script async src="/.netlify/scripts/ar" data-netlify-deploy-id="6b1e17bf6bb504baea40e43c" data-netlify-site-id="f5f00931-7df5-47bd-8e1c-d65d3b532d00" data-agent-runner-id="6b1e174ace2b29f03f6fad8b"></script>
