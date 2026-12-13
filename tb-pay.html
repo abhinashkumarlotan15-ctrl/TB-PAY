@@ -1493,12 +1493,14 @@
       var prevSerialized = JSON.stringify({
         p: APP_STATE.payInOrders,
         w: APP_STATE.payoutOrders,
-        m: APP_STATE.merchants
+        m: APP_STATE.merchants,
+        l: APP_STATE.ledgerEntries
       });
       var nextSerialized = JSON.stringify({
         p: fresh.payInOrders,
         w: fresh.payoutOrders,
-        m: fresh.merchants
+        m: fresh.merchants,
+        l: fresh.ledgerEntries
       });
 
       APP_STATE.adminCreds = fresh.adminCreds;
@@ -1506,6 +1508,8 @@
       APP_STATE.payInOrders = fresh.payInOrders;
       APP_STATE.payoutOrders = fresh.payoutOrders;
       APP_STATE.cashFlow = fresh.cashFlow;
+      APP_STATE.ledgerEntries = fresh.ledgerEntries;
+      APP_STATE.activityLog = fresh.activityLog;
       APP_STATE.savedAccounts = fresh.savedAccounts;
       APP_STATE.qrSlots = fresh.qrSlots;
 
@@ -1688,6 +1692,9 @@
         { merchantId: '100777143', type: 'Adjustment', dir: 'Credit', txId: 'ADJ-9efb0495', amount: 37407.40, fee: 0.00, net: 37407.40, before: 0.00, after: 37407.40, note: '', time: '03 Dec 2026, 07:37:00 pm' }
       ],
 
+      ledgerEntries: [],
+      activityLog: [],
+
       // Saved Bank Accounts
       savedAccounts: [
         {
@@ -1726,7 +1733,14 @@
     function loadPersistedState() {
       try {
         var raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return JSON.parse(JSON.stringify(DEFAULT_APP_STATE));
+        if (!raw) {
+          var initial = JSON.parse(JSON.stringify(DEFAULT_APP_STATE));
+          initial.ledgerEntries = initial.cashFlow.map(function (entry) {
+            return createLedgerMovement(entry.merchantId, entry.txId, entry.type, entry.before, entry.after, 'legacy_clearing');
+          }).filter(Boolean);
+          refreshWalletMetrics(initial);
+          return initial;
+        }
         var parsed = JSON.parse(raw);
         var merged = JSON.parse(JSON.stringify(DEFAULT_APP_STATE));
         if (parsed.adminCreds) merged.adminCreds = parsed.adminCreds;
@@ -1734,49 +1748,144 @@
           merged.merchants = parsed.merchants;
           for (var mi = 0; mi < merged.merchants.length; mi++) {
             if (!merged.merchants[mi].payoutApiKey) {
-              merged.merchants[mi].payoutApiKey = '6c8f3b21d904e5a77b12c4098f3a1d62';
+              var defaultMerchant = DEFAULT_APP_STATE.merchants.find(function (item) { return item.id === merged.merchants[mi].id; });
+              merged.merchants[mi].payoutApiKey = defaultMerchant ? defaultMerchant.payoutApiKey : '';
             }
             if (merged.merchants[mi].id === '100777143') {
               if (!merged.merchants[mi].password || merged.merchants[mi].password === '••••••••••') {
                 merged.merchants[mi].password = '832530';
               }
-              merged.merchants[mi].twoFactorEnabled = false;
-              merged.merchants[mi].twoFactorSetupDone = true;
-            } else {
-              merged.merchants[mi].twoFactorEnabled = true;
-              if (typeof merged.merchants[mi].twoFactorSetupDone !== 'boolean') {
-                merged.merchants[mi].twoFactorSetupDone = true;
-              }
+            }
+            var baseline = DEFAULT_APP_STATE.merchants.find(function (item) { return item.id === merged.merchants[mi].id; });
+            if (typeof merged.merchants[mi].twoFactorEnabled !== 'boolean') {
+              merged.merchants[mi].twoFactorEnabled = baseline ? baseline.twoFactorEnabled : false;
+            }
+            if (typeof merged.merchants[mi].twoFactorSetupDone !== 'boolean') {
+              merged.merchants[mi].twoFactorSetupDone = baseline ? baseline.twoFactorSetupDone : false;
             }
           }
         }
         if (Array.isArray(parsed.payInOrders)) merged.payInOrders = parsed.payInOrders;
         if (Array.isArray(parsed.payoutOrders)) merged.payoutOrders = parsed.payoutOrders;
         if (Array.isArray(parsed.cashFlow)) merged.cashFlow = parsed.cashFlow;
+        if (Array.isArray(parsed.ledgerEntries)) merged.ledgerEntries = parsed.ledgerEntries;
+        if (Array.isArray(parsed.activityLog)) merged.activityLog = parsed.activityLog;
         if (Array.isArray(parsed.savedAccounts)) merged.savedAccounts = parsed.savedAccounts;
         if (Array.isArray(parsed.qrSlots) && parsed.qrSlots.length === 5) merged.qrSlots = parsed.qrSlots;
+        merged.payInOrders.forEach(function (order) {
+          order.createdAt = order.createdAt || Date.parse(order.time || '') || Date.now();
+          order.netAmount = typeof order.netAmount === 'number' ? order.netAmount : +(order.amount - order.fee).toFixed(2);
+          order.qrNonce = order.qrNonce || '';
+          if (order.status === 'Failed') order.status = order.expiresAt && Date.now() >= order.expiresAt ? 'Expired' : 'Rejected';
+        });
+        merged.payoutOrders.forEach(function (order) {
+          order.createdAt = order.createdAt || Date.parse(order.time || '') || Date.now();
+          order.rail = order.rail || (order.payoutType === 'USDT' ? 'USDT_TRC20' : 'BANK');
+          order.beneficiaryName = order.beneficiaryName || order.beneficiary || '';
+          order.accountNumber = order.accountNumber || order.account || '';
+          order.usdtAddress = order.usdtAddress || order.walletAddress || '';
+          if (order.status === 'Failed') order.status = 'Rejected';
+        });
+        if (!Array.isArray(parsed.ledgerEntries)) {
+          merged.ledgerEntries = merged.cashFlow.map(function (entry) {
+            return createLedgerMovement(entry.merchantId, entry.txId, entry.type, entry.before, entry.after, 'legacy_clearing');
+          }).filter(Boolean);
+        }
+        refreshWalletMetrics(merged);
         return merged;
       } catch (e) {
-        return JSON.parse(JSON.stringify(DEFAULT_APP_STATE));
+        console.error('Unable to load saved TB PAY data. Existing browser data was not overwritten.', e);
+        throw e;
       }
     }
 
+    function refreshWalletMetrics(state) {
+      state = state || APP_STATE;
+      state.merchants.forEach(function (merchant) {
+        var payIns = state.payInOrders.filter(function (order) {
+          return order.merchantId === merchant.id && order.status === 'Success';
+        });
+        var payouts = state.payoutOrders.filter(function (order) {
+          return order.merchantId === merchant.id;
+        });
+        merchant.availableBalance = Number(merchant.balance || 0);
+        merchant.inProcessBalance = +payouts.reduce(function (sum, order) {
+          return sum + (order.status === 'Pending' ? Number(order.amount || 0) + Number(order.fee || 0) : 0);
+        }, 0).toFixed(2);
+        merchant.totalPayIn = +payIns.reduce(function (sum, order) { return sum + Number(order.amount || 0); }, 0).toFixed(2);
+        merchant.totalPayout = +payouts.reduce(function (sum, order) {
+          return sum + (order.status === 'Success' ? Number(order.amount || 0) : 0);
+        }, 0).toFixed(2);
+        merchant.totalFees = +(
+          payIns.reduce(function (sum, order) { return sum + Number(order.fee || 0); }, 0) +
+          payouts.reduce(function (sum, order) { return sum + (order.status === 'Success' ? Number(order.fee || 0) : 0); }, 0)
+        ).toFixed(2);
+      });
+    }
+
+    function recordActivity(action, merchantId, beforeBalance, afterBalance, details) {
+      var isAdmin = APP_STATE.role === 'admin';
+      APP_STATE.activityLog.unshift({
+        id: 'ACT-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10),
+        action: action,
+        actor: isAdmin ? 'Admin' : 'Merchant',
+        actorId: isAdmin ? APP_STATE.adminCreds.id : (APP_STATE.currentUserId || merchantId || ''),
+        merchantId: merchantId || (isAdmin ? '' : APP_STATE.currentUserId),
+        beforeBalance: Number(beforeBalance || 0),
+        afterBalance: Number(afterBalance || 0),
+        timestamp: new Date().toISOString(),
+        details: details || {}
+      });
+    }
+
+    function createLedgerMovement(merchantId, reference, kind, beforeBalance, afterBalance, clearingAccount) {
+      var delta = +(Number(afterBalance || 0) - Number(beforeBalance || 0)).toFixed(2);
+      if (!delta) return null;
+      var amount = Math.abs(delta);
+      var offset = clearingAccount || 'settlement_clearing';
+      return {
+        id: 'LED-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10),
+        merchantId: merchantId,
+        reference: reference || '',
+        kind: kind || 'Balance Movement',
+        debit: delta > 0
+          ? { accountCode: offset, amount: amount }
+          : { accountCode: 'merchant_wallet', amount: amount },
+        credit: delta > 0
+          ? { accountCode: 'merchant_wallet', amount: amount }
+          : { accountCode: offset, amount: amount },
+        beforeBalance: Number(beforeBalance || 0),
+        afterBalance: Number(afterBalance || 0),
+        timestamp: new Date().toISOString()
+      };
+    }
+
+    function recordLedgerMovement(merchantId, reference, kind, beforeBalance, afterBalance, clearingAccount) {
+      var entry = createLedgerMovement(merchantId, reference, kind, beforeBalance, afterBalance, clearingAccount);
+      if (entry) APP_STATE.ledgerEntries.unshift(entry);
+    }
+
     function savePersistedState() {
+      refreshWalletMetrics();
+      var snapshot = {
+        adminCreds: APP_STATE.adminCreds,
+        merchants: APP_STATE.merchants,
+        payInOrders: APP_STATE.payInOrders,
+        payoutOrders: APP_STATE.payoutOrders,
+        cashFlow: APP_STATE.cashFlow,
+        ledgerEntries: APP_STATE.ledgerEntries,
+        activityLog: APP_STATE.activityLog,
+        savedAccounts: APP_STATE.savedAccounts,
+        qrSlots: APP_STATE.qrSlots
+      };
       try {
-        var snapshot = {
-          adminCreds: APP_STATE.adminCreds,
-          merchants: APP_STATE.merchants,
-          payInOrders: APP_STATE.payInOrders,
-          payoutOrders: APP_STATE.payoutOrders,
-          cashFlow: APP_STATE.cashFlow,
-          savedAccounts: APP_STATE.savedAccounts,
-          qrSlots: APP_STATE.qrSlots
-        };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-        if (tbPayChannel) {
-          tbPayChannel.postMessage({ type: 'STATE_UPDATED', ts: Date.now() });
-        }
-      } catch (e) {}
+      } catch (e) {
+        console.error('Unable to save TB PAY data to this browser.', e);
+        showToast('Could not save data. Export a backup and check browser storage settings.', true);
+        throw e;
+      }
+      if (tbPayChannel) tbPayChannel.postMessage({ type: 'STATE_UPDATED', ts: Date.now() });
     }
 
     function escapeHtml(str) {
@@ -2098,6 +2207,9 @@
 
         APP_STATE.role = role;
         APP_STATE.currentUserId = userId;
+        var loginMerchant = role === 'merchant' ? APP_STATE.merchants.find(function (m) { return m.id === userId; }) : null;
+        recordActivity('Login', userId, loginMerchant ? loginMerchant.balance : 0, loginMerchant ? loginMerchant.balance : 0);
+        savePersistedState();
 
         if (APP_STATE.role === 'admin') {
           document.getElementById('roleModeBadge').textContent = 'Super Admin';
@@ -2259,6 +2371,7 @@
         }
         targetMerchant.twoFactorEnabled = true;
         targetMerchant.twoFactorSetupDone = true;
+        recordActivity('2FA Verification', targetMerchant.id, targetMerchant.balance, targetMerchant.balance, { result: 'Success', setup: true });
         savePersistedState();
         document.getElementById('twoFaSetupCard').classList.add('hidden');
         showToast('Google Authenticator activated! Proceeding to dashboard...');
@@ -2285,6 +2398,8 @@
           showToast('Invalid Admin Google PIN', true);
           return;
         }
+        recordActivity('2FA Verification', '', 0, 0, { result: 'Success' });
+        savePersistedState();
         completeAuthenticatedLogin('admin', pendingUserId);
         return;
       }
@@ -2311,6 +2426,8 @@
           showToast('Incorrect or expired Google Authenticator code. Login denied.', true);
           return;
         }
+        recordActivity('2FA Verification', targetMerchant.id, targetMerchant.balance, targetMerchant.balance, { result: 'Success' });
+        savePersistedState();
         completeAuthenticatedLogin('merchant', targetMerchant.id);
       });
     }
@@ -2544,6 +2661,10 @@
             '<div class="card-header">Account Information</div>' +
             '<div class="card-body">' +
               '<div class="kv-row"><span class="kv-label">Available amount</span><span class="kv-val-red tabular-nums">' + formatINR(m.balance) + '</span></div>' +
+              '<div class="kv-row"><span class="kv-label">In-process payouts</span><span class="tabular-nums">' + formatINR(m.inProcessBalance) + '</span></div>' +
+              '<div class="kv-row"><span class="kv-label">Lifetime pay-ins</span><span class="tabular-nums">' + formatINR(m.totalPayIn) + '</span></div>' +
+              '<div class="kv-row"><span class="kv-label">Lifetime payouts</span><span class="tabular-nums">' + formatINR(m.totalPayout) + '</span></div>' +
+              '<div class="kv-row"><span class="kv-label">Lifetime fees</span><span class="tabular-nums">' + formatINR(m.totalFees) + '</span></div>' +
               '<div class="kv-row"><span class="kv-label">Account status</span><span class="' + (m.status === 'Active' ? 'kv-val-green' : 'kv-val-red') + '">' + m.status + '</span></div>' +
             '</div>' +
           '</div>' +
@@ -2678,15 +2799,20 @@
         source: 'Recharge portal',
         amount: raw,
         fee: fee,
+        netAmount: +(raw - fee).toFixed(2),
         customUpi: '',
+        qrNonce: 'QR-' + Date.now() + '-' + Math.random().toString(36).slice(2, 14),
         utr: '',
         utrSubmitted: false,
         expiresAt: Date.now() + 10 * 60 * 1000,
+        createdAt: new Date().toISOString(),
+        approvedAt: null,
         status: 'Pending',
         time: nowFormatted()
       };
 
       APP_STATE.payInOrders.unshift(newOrder);
+      recordActivity('Recharge Order Created', m.id, m.balance, m.balance, { orderNo: orderNo, amount: raw, fee: fee });
       savePersistedState();
       showToast('Order ' + orderNo + ' & Payment QR generated');
       openCashierPage(newOrder);
@@ -2988,19 +3114,31 @@
       for (var i = 0; i < merchantSavedAccounts.length; i++) {
         var entry = merchantSavedAccounts[i];
         var a = entry.item;
-        accOptions += '<option value="' + entry.globalIdx + '">' + escapeHtml(a.holder) + ' - ' + escapeHtml(a.bank) + ' (' + escapeHtml(a.account) + ')</option>';
-        savedRows += '<tr>' +
-          '<td>Bank INR</td>' +
-          '<td><strong>' + escapeHtml(a.holder) + '</strong> • ' + escapeHtml(a.bank) + '<br><span class="mono" style="font-size:12px;color:#606266;">' + escapeHtml(a.account) + ' — ' + escapeHtml(a.ifsc) + '</span></td>' +
-          '<td class="tabular-nums" style="font-size:12px;">' + escapeHtml(a.added) + '</td>' +
-          '<td style="white-space:nowrap;">' +
-            '<button type="button" class="btn btn-blue btn-sm" onclick="useSavedAccountRow(' + entry.globalIdx + ')">Use</button> ' +
-            '<button type="button" class="btn btn-red btn-sm" onclick="deleteSavedAccountRow(' + entry.globalIdx + ')">Delete</button>' +
-          '</td>' +
-        '</tr>';
+        if (a.rail === 'USDT_TRC20') {
+          savedRows += '<tr>' +
+            '<td>USDT ' + escapeHtml(a.network || 'TRC-20') + '</td>' +
+            '<td><strong>' + escapeHtml(a.holder || 'USDT Wallet') + '</strong><br><span class="mono" style="font-size:12px;color:#606266;word-break:break-all;">' + escapeHtml(a.usdtAddress || a.account || '') + '</span></td>' +
+            '<td class="tabular-nums" style="font-size:12px;">' + escapeHtml(a.added || '') + '</td>' +
+            '<td style="white-space:nowrap;">' +
+              '<button type="button" class="btn btn-blue btn-sm" onclick="useSavedUsdtAccount(' + entry.globalIdx + ')">Use</button> ' +
+              '<button type="button" class="btn btn-red btn-sm" onclick="deleteSavedAccountRow(' + entry.globalIdx + ')">Delete</button>' +
+            '</td>' +
+          '</tr>';
+        } else {
+          accOptions += '<option value="' + entry.globalIdx + '">' + escapeHtml(a.holder) + ' - ' + escapeHtml(a.bank) + ' (' + escapeHtml(a.account) + ')</option>';
+          savedRows += '<tr>' +
+            '<td>Bank INR</td>' +
+            '<td><strong>' + escapeHtml(a.holder) + '</strong> • ' + escapeHtml(a.bank) + '<br><span class="mono" style="font-size:12px;color:#606266;">' + escapeHtml(a.account) + ' — ' + escapeHtml(a.ifsc) + '</span></td>' +
+            '<td class="tabular-nums" style="font-size:12px;">' + escapeHtml(a.added) + '</td>' +
+            '<td style="white-space:nowrap;">' +
+              '<button type="button" class="btn btn-blue btn-sm" onclick="useSavedAccountRow(' + entry.globalIdx + ')">Use</button> ' +
+              '<button type="button" class="btn btn-red btn-sm" onclick="deleteSavedAccountRow(' + entry.globalIdx + ')">Delete</button>' +
+            '</td>' +
+          '</tr>';
+        }
       }
       if (!savedRows) {
-        savedRows = '<tr><td colspan="4" style="text-align:center;color:#909399;padding:16px;">No saved bank accounts yet. Click <strong>+ Add Bank Account</strong> to save one.</td></tr>';
+        savedRows = '<tr><td colspan="4" style="text-align:center;color:#909399;padding:16px;">No saved beneficiary accounts yet.</td></tr>';
       }
 
       var modeSwitcherHtml =
@@ -3047,7 +3185,10 @@
               '</div>' +
             '</div>' +
             '<div id="usdtFeeSummary" style="margin-top:10px;font-size:12px;color:#606266;">Enter an amount above ₹10,000 to view fee &amp; USDT payout conversion.</div>' +
-            '<button id="submitUsdtWdBtn" type="button" class="btn btn-green" style="margin-top:14px;" onclick="submitUsdtWithdrawalRequest()">Submit USDT Withdrawal</button>' +
+            '<div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">' +
+              '<button id="submitUsdtWdBtn" type="button" class="btn btn-green" onclick="submitUsdtWithdrawalRequest()">Submit USDT Withdrawal</button>' +
+              '<label style="font-size:12.5px;color:#606266;display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input id="wdSaveUsdtChk" type="checkbox" checked /> Save this USDT wallet</label>' +
+            '</div>' +
           '</div>' +
         '</div>';
       } else {
@@ -3132,10 +3273,27 @@
       }, 10);
     }
 
+    function useSavedUsdtAccount(globalIdx) {
+      var account = APP_STATE.savedAccounts[globalIdx];
+      if (!account || account.rail !== 'USDT_TRC20') return;
+      APP_STATE.transferMode = 'usdt';
+      renderViewportContent();
+      setTimeout(function () {
+        var network = document.getElementById('usdtNetwork');
+        var address = document.getElementById('usdtWalletAddr');
+        if (network) network.value = account.network || 'TRC-20';
+        if (address) address.value = account.usdtAddress || account.account || '';
+        updateUsdtPreview();
+        if (address) address.focus();
+        showToast('Saved USDT wallet selected');
+      }, 10);
+    }
+
     function deleteSavedAccountRow(globalIdx) {
       var a = APP_STATE.savedAccounts[globalIdx];
       if (!a) return;
       APP_STATE.savedAccounts.splice(globalIdx, 1);
+      recordActivity('Saved Beneficiary Deleted', a.merchantId, 0, 0, { accountId: a.id });
       savePersistedState();
       showToast('Saved bank account removed');
       renderViewportContent();
@@ -3184,6 +3342,7 @@
         ifsc: ifsc,
         added: nowFormatted()
       });
+      recordActivity('Saved Beneficiary Added', m.id, m.balance, m.balance, { accountId: APP_STATE.savedAccounts[0].id });
       savePersistedState();
       closeModal();
       showToast('Bank account added to Saved Accounts');
@@ -3269,19 +3428,25 @@
         var beforeBal = m.balance;
         m.balance = +(m.balance - totalDebit).toFixed(2);
         var orderNo = 'WD20261208' + Math.floor(100000 + Math.random() * 899999);
+        recordLedgerMovement(m.id, orderNo, 'Bank Withdrawal', beforeBal, m.balance, 'payout_clearing');
 
         APP_STATE.payoutOrders.unshift({
           orderNo: orderNo,
           merchantId: m.id,
           payoutType: 'BANK',
+          rail: 'BANK',
           beneficiary: holder,
+          beneficiaryName: holder,
           account: acc,
+          accountNumber: acc,
           ifsc: ifsc,
           bankName: bank,
+          usdtAddress: '',
           amount: amt,
           fee: fee,
           utr: '',
           status: 'Pending',
+          createdAt: new Date().toISOString(),
           time: nowFormatted()
         });
 
@@ -3299,6 +3464,7 @@
           time: nowFormatted()
         });
 
+        recordActivity('Withdrawal Requested', m.id, beforeBal, m.balance, { orderNo: orderNo, rail: 'BANK', amount: amt, fee: fee });
         savePersistedState();
         showToast('Withdrawal request ' + orderNo + ' submitted successfully');
         renderViewportContent();
@@ -3396,28 +3562,55 @@
           return;
         }
 
+        var saveUsdtAccount = document.getElementById('wdSaveUsdtChk') && document.getElementById('wdSaveUsdtChk').checked;
+        if (saveUsdtAccount) {
+          var hasUsdtAccount = APP_STATE.savedAccounts.some(function (saved) {
+            return saved.merchantId === m.id && saved.rail === 'USDT_TRC20' &&
+              (saved.usdtAddress || saved.account) === walletAddr && saved.network === network;
+          });
+          if (!hasUsdtAccount) {
+            var savedUsdt = {
+              id: 'acc_' + Date.now(),
+              merchantId: m.id,
+              rail: 'USDT_TRC20',
+              holder: 'USDT Wallet',
+              network: network,
+              usdtAddress: walletAddr,
+              added: nowFormatted()
+            };
+            APP_STATE.savedAccounts.unshift(savedUsdt);
+            recordActivity('Saved Beneficiary Added', m.id, m.balance, m.balance, { accountId: savedUsdt.id, rail: 'USDT_TRC20' });
+          }
+        }
+
         var rate = Number(APP_STATE.usdtRateInr || 92.00);
         var usdtAmount = +(amt / rate).toFixed(2);
         var beforeBal = m.balance;
         m.balance = +(m.balance - totalDebit).toFixed(2);
         var orderNo = 'USDT' + (network === 'BEP-20' ? 'BEP' : 'TRC') + Math.floor(10000000 + Math.random() * 89999999);
+        recordLedgerMovement(m.id, orderNo, 'USDT Withdrawal', beforeBal, m.balance, 'payout_clearing');
 
         APP_STATE.payoutOrders.unshift({
           orderNo: orderNo,
           merchantId: m.id,
           payoutType: 'USDT',
+          rail: 'USDT_TRC20',
           network: network,
           walletAddress: walletAddr,
+          usdtAddress: walletAddr,
           usdtAmount: usdtAmount,
           usdtRate: rate,
           beneficiary: 'USDT (' + network + ') — ' + usdtAmount.toFixed(2) + ' USDT',
+          beneficiaryName: 'USDT (' + network + ') — ' + usdtAmount.toFixed(2) + ' USDT',
           account: walletAddr,
+          accountNumber: '',
           ifsc: network,
           bankName: 'USDT ' + network,
           amount: amt,
           fee: fee,
           utr: '',
           status: 'Pending',
+          createdAt: new Date().toISOString(),
           time: nowFormatted()
         });
 
@@ -3435,6 +3628,7 @@
           time: nowFormatted()
         });
 
+        recordActivity('Withdrawal Requested', m.id, beforeBal, m.balance, { orderNo: orderNo, rail: 'USDT_TRC20', amount: amt, fee: fee, network: network });
         savePersistedState();
         showToast('USDT (' + network + ') withdrawal ' + orderNo + ' submitted to Admin Panel');
         renderViewportContent();
@@ -3517,6 +3711,7 @@
       }
 
       m.password = newVal;
+      recordActivity('Password Changed', m.id, m.balance, m.balance, { credential: 'login' });
       savePersistedState();
       showToast('Login password updated & synced to directory');
       renderViewportContent();
@@ -3547,6 +3742,7 @@
       }
 
       m.paymentPassword = newVal;
+      recordActivity('Password Changed', m.id, m.balance, m.balance, { credential: 'payment' });
       savePersistedState();
       showToast('Payment password updated & synced to directory');
       renderViewportContent();
@@ -3824,6 +4020,8 @@
             '<div><label style="font-size:12.5px;color:#606266;">Pay-in Fee (%)</label><input id="edMInFee" type="number" step="0.1" class="form-field tabular-nums" value="' + m.payInFee + '" /></div>' +
             '<div><label style="font-size:12.5px;color:#606266;">Payout Fee (%)</label><input id="edMOutFee" type="number" step="0.1" class="form-field tabular-nums" value="' + m.payoutFee + '" /></div>' +
           '</div>' +
+          '<div style="margin-bottom:10px;"><label style="font-size:12.5px;color:#606266;">Pay-in Upstream Key</label><input id="edMPayInKey" class="form-field mono" value="' + escapeHtml(m.payInApiKey || '') + '" /></div>' +
+          '<div style="margin-bottom:14px;"><label style="font-size:12.5px;color:#606266;">Payout Upstream Key</label><input id="edMPayoutKey" class="form-field mono" value="' + escapeHtml(m.payoutApiKey || '') + '" /></div>' +
           '<div style="display:flex;justify-content:flex-end;gap:8px;">' +
             '<button class="btn btn-outline" onclick="closeModal()">Cancel</button>' +
             '<button class="btn btn-blue" onclick="saveMerchantEdits(' + idx + ')">Save Changes</button>' +
@@ -3835,9 +4033,13 @@
     function saveMerchantEdits(idx) {
       var m = APP_STATE.merchants[idx];
       if (!m) return;
+      var previousBalance = m.balance;
+      var oldPayInKey = m.payInApiKey || '';
+      var oldPayoutKey = m.payoutApiKey || '';
       var newBal = parseFloat(document.getElementById('edMBal').value);
       if (!isNaN(newBal) && newBal !== m.balance) {
         var diff = +(newBal - m.balance).toFixed(2);
+        recordLedgerMovement(m.id, 'ADJ-' + Date.now(), 'Admin Adjustment', m.balance, newBal, 'admin_adjustment_clearing');
         APP_STATE.cashFlow.unshift({
           merchantId: m.id,
           type: 'Admin Adjustment',
@@ -3856,6 +4058,17 @@
       m.name = document.getElementById('edMName').value.trim() || m.name;
       m.payInFee = parseFloat(document.getElementById('edMInFee').value) || 0;
       m.payoutFee = parseFloat(document.getElementById('edMOutFee').value) || 0;
+      m.payInApiKey = (document.getElementById('edMPayInKey').value || '').trim();
+      m.payoutApiKey = (document.getElementById('edMPayoutKey').value || '').trim();
+      if (m.payInApiKey !== oldPayInKey || m.payoutApiKey !== oldPayoutKey) {
+        recordActivity('Admin Upstream Key Updated', m.id, m.balance, m.balance, {
+          payInKeyChanged: m.payInApiKey !== oldPayInKey,
+          payoutKeyChanged: m.payoutApiKey !== oldPayoutKey
+        });
+      }
+      if (newBal !== previousBalance && !isNaN(newBal)) {
+        recordActivity('Admin Balance Adjusted', m.id, previousBalance, newBal, { balance: newBal });
+      }
       savePersistedState();
       closeModal();
       showToast('Merchant ' + m.id + ' updated');
@@ -3900,7 +4113,8 @@
               '<option value="ALL" ' + (stFilter === 'ALL' ? 'selected' : '') + '>All Status</option>' +
               '<option value="Pending" ' + (stFilter === 'Pending' ? 'selected' : '') + '>Pending</option>' +
               '<option value="Success" ' + (stFilter === 'Success' ? 'selected' : '') + '>Success</option>' +
-              '<option value="Failed" ' + (stFilter === 'Failed' ? 'selected' : '') + '>Failed</option>' +
+              '<option value="Rejected" ' + (stFilter === 'Rejected' ? 'selected' : '') + '>Rejected</option>' +
+              '<option value="Expired" ' + (stFilter === 'Expired' ? 'selected' : '') + '>Expired</option>' +
             '</select>' +
           '</div>' +
         '</div>' +
@@ -3917,15 +4131,20 @@
       for (var i = 0; i < APP_STATE.payInOrders.length; i++) {
         var o = APP_STATE.payInOrders[i];
         if (o.orderNo === orderNo && o.status === 'Pending') {
+          var beforeBal = 0;
+          var afterBal = 0;
           if (isApprove) {
             o.status = 'Success';
+            o.approvedAt = new Date().toISOString();
             if (!o.utr) o.utr = String(Math.floor(600000000000 + Math.random() * 399999999999));
             var netCredit = +(o.amount - o.fee).toFixed(2);
             for (var mIdx = 0; mIdx < APP_STATE.merchants.length; mIdx++) {
               var m = APP_STATE.merchants[mIdx];
               if (m.id === o.merchantId) {
-                var beforeBal = m.balance;
+                beforeBal = m.balance;
                 m.balance = +(m.balance + netCredit).toFixed(2);
+                afterBal = m.balance;
+                recordLedgerMovement(m.id, o.orderNo, 'Pay-in Credit', beforeBal, m.balance, 'payin_clearing');
                 APP_STATE.cashFlow.unshift({
                   merchantId: m.id,
                   type: 'Pay-in Credit',
@@ -3942,10 +4161,15 @@
                 break;
               }
             }
+            recordActivity('Admin UTR Approved', o.merchantId, beforeBal, afterBal, { orderNo: o.orderNo, utr: o.utr, amount: o.amount });
             savePersistedState();
             showToast('Pay-in ' + orderNo + ' Approved & Credited');
           } else {
-            o.status = 'Failed';
+            o.status = 'Rejected';
+            var rejectedMerchant = APP_STATE.merchants.find(function (merchant) { return merchant.id === o.merchantId; });
+            beforeBal = rejectedMerchant ? rejectedMerchant.balance : 0;
+            afterBal = beforeBal;
+            recordActivity('Admin UTR Rejected', o.merchantId, beforeBal, afterBal, { orderNo: o.orderNo, utr: o.utr || '', amount: o.amount });
             savePersistedState();
             showToast('Pay-in ' + orderNo + ' Rejected', true);
           }
@@ -4002,7 +4226,7 @@
               '<option value="ALL" ' + (stFilter === 'ALL' ? 'selected' : '') + '>All Status</option>' +
               '<option value="Pending" ' + (stFilter === 'Pending' ? 'selected' : '') + '>Pending</option>' +
               '<option value="Success" ' + (stFilter === 'Success' ? 'selected' : '') + '>Success</option>' +
-              '<option value="Failed" ' + (stFilter === 'Failed' ? 'selected' : '') + '>Failed</option>' +
+              '<option value="Rejected" ' + (stFilter === 'Rejected' ? 'selected' : '') + '>Rejected</option>' +
             '</select>' +
           '</div>' +
         '</div>' +
@@ -4021,21 +4245,27 @@
         if (w.orderNo === orderNo && w.status === 'Pending') {
           if (isApprove) {
             w.status = 'Success';
+            w.approvedAt = new Date().toISOString();
             if (!w.utr) {
               w.utr = w.payoutType === 'USDT'
                 ? ('0x' + generateRandomHex32().slice(0, 16))
                 : String(Math.floor(7000000000 + Math.random() * 2999999999));
             }
+            var paidMerchant = APP_STATE.merchants.find(function (merchant) { return merchant.id === w.merchantId; });
+            var paidBalance = paidMerchant ? paidMerchant.balance : 0;
+            recordActivity('Withdrawal Approved', w.merchantId, paidBalance, paidBalance, { orderNo: w.orderNo, utr: w.utr, amount: w.amount });
             savePersistedState();
             showToast((w.payoutType === 'USDT' ? 'USDT (' + w.network + ') ' : 'Withdrawal ') + orderNo + ' Approved (' + w.utr + ')');
           } else {
-            w.status = 'Failed';
+            w.status = 'Rejected';
+            w.rejectedAt = new Date().toISOString();
             var refundAmt = +(w.amount + w.fee).toFixed(2);
             for (var mIdx = 0; mIdx < APP_STATE.merchants.length; mIdx++) {
               var m = APP_STATE.merchants[mIdx];
               if (m.id === w.merchantId) {
                 var beforeBal = m.balance;
                 m.balance = +(m.balance + refundAmt).toFixed(2);
+                recordLedgerMovement(m.id, w.orderNo, 'Withdrawal Refund', beforeBal, m.balance, 'payout_clearing');
                 APP_STATE.cashFlow.unshift({
                   merchantId: m.id,
                   type: 'Refund',
@@ -4049,6 +4279,7 @@
                   note: (w.payoutType === 'USDT' ? 'USDT ' + w.network + ' withdrawal' : 'Withdrawal') + ' rejected by Admin — refunded',
                   time: nowFormatted()
                 });
+                recordActivity('Withdrawal Rejected', m.id, beforeBal, m.balance, { orderNo: w.orderNo, amount: w.amount, fee: w.fee });
                 break;
               }
             }
@@ -4321,7 +4552,158 @@
           '</div>' +
           '<button class="el-btn el-btn-primary" onclick="saveAdminCredentials()">Save Admin Credentials</button>' +
         '</div>' +
+      '</div>' +
+      '<div class="card" style="max-width:720px;margin-top:16px;">' +
+        '<div class="card-header">Persistent Data Backup &amp; Controls</div>' +
+        '<div class="card-body">' +
+          '<p style="font-size:12.5px;color:#606266;line-height:1.55;">Data is saved to this browser automatically. JSON backup includes transaction history, wallet balances, saved beneficiaries, ledger and audit entries (but excludes credentials and API keys).</p>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            '<button class="btn btn-blue" onclick="exportFullActivity(\'json\')">Export Full History (JSON)</button>' +
+            '<button class="btn btn-outline" onclick="exportFullActivity(\'csv\')">Export Full History (CSV)</button>' +
+            '<button class="btn btn-outline" onclick="document.getElementById(\'activityBackupFile\').click()">Restore JSON Backup</button>' +
+            '<input id="activityBackupFile" type="file" accept="application/json,.json" class="hidden" onchange="restoreActivityBackup(this.files && this.files[0])" />' +
+            '<button class="btn btn-red" onclick="resetDemoData()">Reset Demo Data</button>' +
+          '</div>' +
+        '</div>' +
       '</div>';
+    }
+
+    function downloadDataFile(filename, contents, mimeType) {
+      var blob = new Blob([contents], { type: mimeType });
+      var url = URL.createObjectURL(blob);
+      var link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    }
+
+    function exportFullActivity(format) {
+      if (APP_STATE.role !== 'admin') {
+        showToast('Only an administrator can export the full data backup', true);
+        return;
+      }
+      var backup = {
+        schemaVersion: 1,
+        exportedAt: new Date().toISOString(),
+        merchants: APP_STATE.merchants.map(function (merchant) {
+          return {
+            id: merchant.id,
+            balance: merchant.balance,
+            availableBalance: merchant.availableBalance,
+            inProcessBalance: merchant.inProcessBalance,
+            totalPayIn: merchant.totalPayIn,
+            totalPayout: merchant.totalPayout,
+            totalFees: merchant.totalFees
+          };
+        }),
+        payInOrders: APP_STATE.payInOrders,
+        payoutOrders: APP_STATE.payoutOrders,
+        cashFlow: APP_STATE.cashFlow,
+        ledgerEntries: APP_STATE.ledgerEntries,
+        savedAccounts: APP_STATE.savedAccounts,
+        activityLog: APP_STATE.activityLog
+      };
+      if (format === 'json') {
+        downloadDataFile('tb-pay-backup-' + Date.now() + '.json', JSON.stringify(backup, null, 2), 'application/json');
+        return;
+      }
+
+      var rows = [['recordType', 'id', 'timestamp', 'actor', 'merchantId', 'action', 'orderNo', 'status', 'amount', 'fee', 'utr', 'beforeBalance', 'afterBalance', 'details']];
+      APP_STATE.activityLog.forEach(function (item) {
+        rows.push(['activity', item.id, item.timestamp, item.actor, item.merchantId, item.action, '', '', '', '', '', item.beforeBalance, item.afterBalance, JSON.stringify(item.details || {})]);
+      });
+      APP_STATE.payInOrders.forEach(function (item) {
+        rows.push(['payin', '', item.createdAt || item.time, '', item.merchantId, '', item.orderNo, item.status, item.amount, item.fee, item.utr, '', '', '']);
+      });
+      APP_STATE.payoutOrders.forEach(function (item) {
+        rows.push(['payout', '', item.createdAt || item.time, '', item.merchantId, '', item.orderNo, item.status, item.amount, item.fee, item.utr, '', '', '']);
+      });
+      APP_STATE.cashFlow.forEach(function (item) {
+        rows.push(['ledger', '', item.time, '', item.merchantId, item.type, item.txId, '', item.amount, item.fee, '', item.before, item.after, item.note || '']);
+      });
+      APP_STATE.ledgerEntries.forEach(function (item) {
+        rows.push(['double-entry', item.id, item.timestamp, '', item.merchantId, item.kind, item.reference, '', item.debit.amount, 0, '', item.beforeBalance, item.afterBalance, item.debit.accountCode + ' -> ' + item.credit.accountCode]);
+      });
+      var csv = rows.map(function (row) {
+        return row.map(function (cell) {
+          var value = String(cell == null ? '' : cell);
+          return '"' + value.replace(/"/g, '""') + '"';
+        }).join(',');
+      }).join('\r\n');
+      downloadDataFile('tb-pay-history-' + Date.now() + '.csv', csv, 'text/csv;charset=utf-8');
+    }
+
+    function restoreActivityBackup(file) {
+      if (APP_STATE.role !== 'admin') {
+        showToast('Only an administrator can restore a data backup', true);
+        return;
+      }
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        try {
+          var backup = JSON.parse(String(reader.result || ''));
+          if (backup.schemaVersion !== 1 || !Array.isArray(backup.payInOrders) || !Array.isArray(backup.payoutOrders) ||
+              !Array.isArray(backup.cashFlow) || !Array.isArray(backup.ledgerEntries) || !Array.isArray(backup.activityLog) || !Array.isArray(backup.merchants)) {
+            throw new Error('Unsupported or incomplete backup file.');
+          }
+          if (!window.confirm('Restore transaction, ledger, beneficiary and wallet data from this backup? Existing audit entries will be retained.')) return;
+          var existingLogIds = {};
+          APP_STATE.activityLog.forEach(function (entry) { existingLogIds[entry.id] = true; });
+          backup.activityLog.forEach(function (entry) {
+            if (entry && entry.id && !existingLogIds[entry.id]) APP_STATE.activityLog.push(entry);
+          });
+          APP_STATE.payInOrders = backup.payInOrders;
+          APP_STATE.payoutOrders = backup.payoutOrders;
+          APP_STATE.cashFlow = backup.cashFlow;
+          APP_STATE.ledgerEntries = backup.ledgerEntries;
+          APP_STATE.savedAccounts = Array.isArray(backup.savedAccounts) ? backup.savedAccounts : [];
+          backup.merchants.forEach(function (stored) {
+            var merchant = APP_STATE.merchants.find(function (item) { return item.id === stored.id; });
+            if (merchant && Number.isFinite(Number(stored.balance))) merchant.balance = Number(stored.balance);
+          });
+          recordActivity('Backup Restored', '', 0, 0, { exportedAt: backup.exportedAt || '' });
+          savePersistedState();
+          showToast('Backup restored and saved to this browser');
+          renderShell();
+        } catch (error) {
+          console.error('Unable to restore TB PAY backup.', error);
+          showToast('Backup could not be restored: ' + error.message, true);
+        } finally {
+          var input = document.getElementById('activityBackupFile');
+          if (input) input.value = '';
+        }
+      };
+      reader.onerror = function () { showToast('Could not read the selected backup file', true); };
+      reader.readAsText(file);
+    }
+
+    function resetDemoData() {
+      if (APP_STATE.role !== 'admin') {
+        showToast('Only an administrator can reset demo data', true);
+        return;
+      }
+      if (!window.confirm('Reset demo merchants, balances, transactions and saved accounts? The audit history will be retained.')) return;
+      var auditHistory = APP_STATE.activityLog.slice();
+      var defaults = JSON.parse(JSON.stringify(DEFAULT_APP_STATE));
+      APP_STATE.adminCreds = defaults.adminCreds;
+      APP_STATE.merchants = defaults.merchants;
+      APP_STATE.payInOrders = defaults.payInOrders;
+      APP_STATE.payoutOrders = defaults.payoutOrders;
+      APP_STATE.cashFlow = defaults.cashFlow;
+      APP_STATE.ledgerEntries = defaults.ledgerEntries;
+      APP_STATE.savedAccounts = defaults.savedAccounts;
+      APP_STATE.qrSlots = defaults.qrSlots;
+      APP_STATE.activityLog = auditHistory;
+      recordActivity('Demo Data Reset', '', 0, 0);
+      savePersistedState();
+      var accountLabel = document.getElementById('topbarAccountLabel');
+      if (accountLabel) accountLabel.textContent = APP_STATE.adminCreds.id;
+      renderShell();
+      showToast('Demo data reset. Audit history was preserved.');
     }
 
     function saveAdminCredentials() {
@@ -4337,6 +4719,7 @@
       APP_STATE.adminCreds.id = newId;
       APP_STATE.adminCreds.pass = newPass;
       APP_STATE.adminCreds.pin = newPin;
+      recordActivity('Admin Credentials Updated', '', 0, 0);
       savePersistedState();
       document.getElementById('topbarAccountLabel').textContent = newId;
       showToast('Admin ID, Password & PIN updated successfully');
@@ -4875,7 +5258,7 @@
 
       // If order is still Pending and 10 minutes already elapsed while away, expire & redirect
       if (order.status === 'Pending' && Date.now() >= order.expiresAt) {
-        order.status = 'Failed';
+        order.status = 'Expired';
         savePersistedState();
         showToast('Payment session expired (10 minutes elapsed)', true);
         closeCashierPage();
@@ -4952,7 +5335,7 @@
           showCashierDoneState(order);
           return;
         }
-        if (order.status === 'Failed') {
+        if (order.status === 'Failed' || order.status === 'Rejected' || order.status === 'Expired') {
           clearInterval(APP_STATE.checkoutTimerId);
           showToast('Payment could not be verified', true);
           closeCashierPage();
@@ -4963,7 +5346,7 @@
         if (remainingMs <= 0) {
           clearInterval(APP_STATE.checkoutTimerId);
           document.getElementById('cashierTimer').textContent = '00:00';
-          order.status = 'Failed';
+          order.status = 'Expired';
           savePersistedState();
           showToast('10-minute payment window expired. Redirecting...', true);
           setTimeout(function () {
@@ -5033,6 +5416,8 @@
       APP_STATE.payInOrders = fresh.payInOrders;
       APP_STATE.payoutOrders = fresh.payoutOrders;
       APP_STATE.cashFlow = fresh.cashFlow;
+      APP_STATE.ledgerEntries = fresh.ledgerEntries;
+      APP_STATE.activityLog = fresh.activityLog;
       renderShell();
       renderAllBackgrounds();
     }
@@ -5112,6 +5497,7 @@
       }
 
       // Save UTR and enter banking buffering/processing state awaiting verification
+      var utrMerchant = APP_STATE.merchants.find(function (merchant) { return merchant.id === order.merchantId; });
       order.utr = utr;
       order.utrSubmitted = true;
       order.status = 'Pending';
@@ -5130,6 +5516,7 @@
         APP_STATE.payInOrders.unshift(order);
       }
 
+      recordActivity('12-Digit UTR Submitted', order.merchantId, utrMerchant ? utrMerchant.balance : 0, utrMerchant ? utrMerchant.balance : 0, { orderNo: order.orderNo, utr: utr });
       savePersistedState();
 
       var utrEventPayload = {
@@ -5163,7 +5550,7 @@
       for (var i = 0; i < APP_STATE.payInOrders.length; i++) {
         var o = APP_STATE.payInOrders[i];
         if (o.status === 'Pending' && o.expiresAt && now >= o.expiresAt) {
-          o.status = 'Failed';
+          o.status = 'Expired';
           changed = true;
         }
       }
