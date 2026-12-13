@@ -2,6 +2,21 @@
 
 `schema.sql` is a PostgreSQL starting schema for replacing the static demo's browser store. The static app currently runs without a server and writes state to the current browser's `localStorage`; it does not call these endpoints.
 
+## Supabase cloud sync for the static demo
+
+The static demo can sync its current state between devices through a Supabase Auth account. It stores one JSON state document per authenticated Supabase user. This is intended for a single-owner demo workspace; it is not a trusted payment ledger or a multi-merchant production backend.
+
+1. In Supabase **SQL Editor**, run [`supabase-sync.sql`](./supabase-sync.sql).
+2. In **Authentication → URL Configuration**, set the deployed app URL as the Site URL and add it to Redirect URLs.
+3. Deploy the site over HTTPS. On the device that already has the desired local data, create or sign in to a Supabase account first. That first sign-in uploads the local state; signing in on another device downloads it.
+4. Use the same Supabase account on each device. The app's existing merchant/admin login remains separate from the cloud account.
+
+The state document uses last-write-wins synchronization. Avoid editing the same workspace on two devices at the same time.
+
+The publishable key in `supabase-config.js` is designed for browser use. Row Level Security restricts each state row to its authenticated owner. Never put a Supabase secret/service-role key in the static site. Because the document contains demo credentials and account details, do not use this prototype to store real payment or bank data.
+
+If Supabase email confirmation is enabled, verify the confirmation email before signing in. The app requires cloud sign-in before showing the merchant/admin login so it does not silently create unsynced device-only changes.
+
 Recommended authenticated REST resources:
 
 | Method | Route | Purpose |
