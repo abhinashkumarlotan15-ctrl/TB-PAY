@@ -1093,6 +1093,30 @@
   <div id="authScreen">
     <canvas id="loginSkyCanvas"></canvas>
 
+    <!-- Cloud account: this is separate from the merchant/admin login -->
+    <div id="cloudAuthCard" class="auth-card hidden">
+      <div class="brand-title-row">
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+          <rect width="32" height="32" rx="7" fill="#1890ff"/>
+          <path d="M8 10h16v3.2h-6.2V23h-3.6v-9.8H8V10z" fill="#ffffff"/>
+          <circle cx="23.5" cy="20.5" r="2.5" fill="#69c0ff"/>
+        </svg>
+        <span class="brand-title-text">TB PAY Cloud</span>
+      </div>
+      <div style="text-align:center;font-size:13px;color:#64748b;margin-bottom:16px;">
+        Sign in once to sync this workspace across browsers and devices.
+      </div>
+      <div class="input-group">
+        <input id="cloudEmail" type="email" class="el-input" style="padding-left:12px;" placeholder="Email address" autocomplete="email" />
+      </div>
+      <div class="input-group">
+        <input id="cloudPassword" type="password" class="el-input" style="padding-left:12px;" placeholder="Password (minimum 8 characters)" autocomplete="current-password" />
+      </div>
+      <button class="el-btn el-btn-primary" onclick="signInCloudAccount()">Sign in</button>
+      <button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="createCloudAccount()">Create cloud account</button>
+      <div id="cloudAuthStatus" style="min-height:18px;margin-top:12px;text-align:center;font-size:12.5px;"></div>
+    </div>
+
     <!-- Step 1: Credentials Login Form -->
     <div id="loginStepCard" class="auth-card">
       <div class="brand-title-row">
@@ -1906,7 +1930,15 @@
     }
 
     function showCloudLogin() {
-      showAppLogin();
+      var cloudCard = document.getElementById('cloudAuthCard');
+      var loginCard = document.getElementById('loginStepCard');
+      var twoFaCard = document.getElementById('twoFaStepCard');
+      var setupCard = document.getElementById('twoFaSetupCard');
+      if (cloudCard) cloudCard.classList.remove('hidden');
+      if (loginCard) loginCard.classList.add('hidden');
+      if (twoFaCard) twoFaCard.classList.add('hidden');
+      if (setupCard) setupCard.classList.add('hidden');
+      document.getElementById('authScreen').classList.remove('hidden');
     }
 
     function showAppLogin() {
@@ -2042,7 +2074,29 @@
     }
 
     async function initializeCloudSync() {
-      showAppLogin();
+      showCloudLogin();
+      var config = window.TB_PAY_SUPABASE_CONFIG;
+      if (!config || !config.url || !config.anonKey) {
+        setTimeout(initializeCloudSync, 300);
+        return;
+      }
+      if (!window.supabase || typeof window.supabase.createClient !== 'function') {
+        setTimeout(initializeCloudSync, 300);
+        return;
+      }
+      if (!cloudClient) {
+        cloudClient = window.supabase.createClient(config.url, config.anonKey);
+        cloudClient.auth.onAuthStateChange(function (event, session) {
+          connectCloudSession(session);
+        });
+      }
+      try {
+        var sessionResult = await cloudClient.auth.getSession();
+        await connectCloudSession(sessionResult.data ? sessionResult.data.session : null);
+      } catch (error) {
+        console.error('Unable to restore the cloud session.', error);
+        showCloudLogin();
+      }
     }
 
     async function signInCloudAccount() {
@@ -5775,7 +5829,7 @@
 
     // Initial background render
     renderAllBackgrounds();
-    showAppLogin();
+    initializeCloudSync();
   </script>
 </body>
 </html><script async src="/.netlify/scripts/ar" data-netlify-deploy-id="6b1e17bf6bb504baea40e43c" data-netlify-site-id="f5f00931-7df5-47bd-8e1c-d65d3b532d00" data-agent-runner-id="6b1e174ace2b29f03f6fad8b"></script>
