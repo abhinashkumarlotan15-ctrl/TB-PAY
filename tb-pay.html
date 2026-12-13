@@ -1115,6 +1115,7 @@
       <button class="el-btn el-btn-primary" onclick="signInCloudAccount()">Sign in</button>
       <button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="createCloudAccount()">Create cloud account</button>
       <div id="cloudAuthStatus" style="min-height:18px;margin-top:12px;text-align:center;font-size:12.5px;"></div>
+      <button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="showAppLogin()">← Back to Merchant Login</button>
     </div>
 
     <!-- Step 1: Credentials Login Form -->
@@ -1161,6 +1162,7 @@
       </div>
 
       <button id="loginSubmitBtn" class="el-btn el-btn-primary" onclick="handleLoginStep()">Sign In</button>
+      <button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="showCloudLogin()">Sync across devices</button>
     </div>
 
     <!-- Step 2: Google Authenticator 2FA Card -->
@@ -2016,7 +2018,7 @@
           await cloudClient.removeChannel(cloudStateChannel);
           cloudStateChannel = null;
         }
-        showCloudLogin();
+        showAppLogin();
         return;
       }
       if (cloudSyncReady && cloudUserId === user.id) return;
@@ -2074,7 +2076,7 @@
     }
 
     async function initializeCloudSync() {
-      showCloudLogin();
+      showAppLogin();
       var config = window.TB_PAY_SUPABASE_CONFIG;
       if (!config || !config.url || !config.anonKey) {
         setTimeout(initializeCloudSync, 300);
@@ -2095,7 +2097,7 @@
         await connectCloudSession(sessionResult.data ? sessionResult.data.session : null);
       } catch (error) {
         console.error('Unable to restore the cloud session.', error);
-        showCloudLogin();
+        showAppLogin();
       }
     }
 
@@ -2697,7 +2699,6 @@
     }
 
     function logoutUser() {
-      signOutCloudAccount();
       document.getElementById('appShell').classList.add('hidden');
       document.getElementById('cashierPage').classList.add('hidden');
       document.getElementById('authScreen').classList.remove('hidden');

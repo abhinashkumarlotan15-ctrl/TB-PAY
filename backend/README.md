@@ -8,14 +8,14 @@ The static demo can sync its current state between devices through a Supabase Au
 
 1. In Supabase **SQL Editor**, run [`supabase-sync.sql`](./supabase-sync.sql).
 2. In **Authentication → URL Configuration**, set the deployed app URL as the Site URL and add it to Redirect URLs.
-3. Deploy the site over HTTPS. On the device that already has the desired local data, create or sign in to a Supabase account first. That first sign-in uploads the local state; signing in on another device downloads it.
+3. Deploy the site over HTTPS. The app opens on the usual Merchant ID/password login. Choose **Sync across devices** to create or sign in to a Supabase account before merchant login when setting up a device. The first sign-in uploads local state if no cloud copy exists; otherwise it downloads the existing cloud state.
 4. Use the same Supabase account on each device. The app's existing merchant/admin login remains separate from the cloud account.
 
 The state document uses last-write-wins synchronization. Avoid editing the same workspace on two devices at the same time.
 
 The publishable key in `supabase-config.js` is designed for browser use. Row Level Security restricts each state row to its authenticated owner. Never put a Supabase secret/service-role key in the static site. Because the document contains demo credentials and account details, do not use this prototype to store real payment or bank data.
 
-If Supabase email confirmation is enabled, verify the confirmation email before signing in. The app requires cloud sign-in before showing the merchant/admin login so it does not silently create unsynced device-only changes.
+If Supabase email confirmation is enabled, verify the confirmation email before signing in. The merchant/admin login remains available without cloud sign-in; changes sync to other devices only after signing in to the same cloud account.
 
 Recommended authenticated REST resources:
 
