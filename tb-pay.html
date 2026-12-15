@@ -587,6 +587,9 @@
       .topbar-btn {
         display: none;
       }
+      .cloud-sync-button {
+        display: inline-flex;
+      }
       .topbar-badge {
         font-size: 10px;
         padding: 2px 6px;
@@ -1093,31 +1096,6 @@
   <div id="authScreen">
     <canvas id="loginSkyCanvas"></canvas>
 
-    <!-- Cloud account: this is separate from the merchant/admin login -->
-    <div id="cloudAuthCard" class="auth-card hidden">
-      <div class="brand-title-row">
-        <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-          <rect width="32" height="32" rx="7" fill="#1890ff"/>
-          <path d="M8 10h16v3.2h-6.2V23h-3.6v-9.8H8V10z" fill="#ffffff"/>
-          <circle cx="23.5" cy="20.5" r="2.5" fill="#69c0ff"/>
-        </svg>
-        <span class="brand-title-text">TB PAY Cloud</span>
-      </div>
-      <div style="text-align:center;font-size:13px;color:#64748b;margin-bottom:16px;">
-        Sign in once to sync this workspace across browsers and devices.
-      </div>
-      <div class="input-group">
-        <input id="cloudEmail" type="email" class="el-input" style="padding-left:12px;" placeholder="Email address" autocomplete="email" />
-      </div>
-      <div class="input-group">
-        <input id="cloudPassword" type="password" class="el-input" style="padding-left:12px;" placeholder="Password (minimum 8 characters)" autocomplete="current-password" />
-      </div>
-      <button class="el-btn el-btn-primary" onclick="signInCloudAccount()">Sign in</button>
-      <button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="createCloudAccount()">Create cloud account</button>
-      <div id="cloudAuthStatus" style="min-height:18px;margin-top:12px;text-align:center;font-size:12.5px;"></div>
-      <button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="showAppLogin()">← Back to Merchant Login</button>
-    </div>
-
     <!-- Step 1: Credentials Login Form -->
     <div id="loginStepCard" class="auth-card">
       <div class="brand-title-row">
@@ -1162,7 +1140,6 @@
       </div>
 
       <button id="loginSubmitBtn" class="el-btn el-btn-primary" onclick="handleLoginStep()">Sign In</button>
-      <button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="showCloudLogin()">Sync across devices</button>
     </div>
 
     <!-- Step 2: Google Authenticator 2FA Card -->
@@ -1264,6 +1241,7 @@
         <span id="roleModeBadge" class="topbar-badge">Merchant</span>
       </div>
       <div class="topbar-right">
+        <button id="cloudSyncButton" type="button" class="topbar-btn cloud-sync-button hidden" onclick="openCloudSyncSettings()">☁ Sync across devices</button>
         <div class="topbar-user" onclick="openLogoutConfirmModal()" title="Click to logout">
           <span id="topbarAccountLabel" class="tabular-nums">100777143</span>
           <span style="font-size:11px;color:#93c5fd;">Logout</span>
@@ -1447,6 +1425,7 @@
     var UTR_ALERT_KEY = 'TBPAY_UTR_LIVE_EVENT';
     var cloudClient = null;
     var cloudUserId = '';
+    var cloudUserEmail = '';
     var cloudSyncReady = false;
     var cloudLastUpdatedAt = '';
     var cloudSaveQueue = Promise.resolve();
@@ -1931,21 +1910,42 @@
       status.style.color = isError ? '#dc2626' : '#64748b';
     }
 
-    function showCloudLogin() {
-      var cloudCard = document.getElementById('cloudAuthCard');
-      var loginCard = document.getElementById('loginStepCard');
-      var twoFaCard = document.getElementById('twoFaStepCard');
-      var setupCard = document.getElementById('twoFaSetupCard');
-      if (cloudCard) cloudCard.classList.remove('hidden');
-      if (loginCard) loginCard.classList.add('hidden');
-      if (twoFaCard) twoFaCard.classList.add('hidden');
-      if (setupCard) setupCard.classList.add('hidden');
-      document.getElementById('authScreen').classList.remove('hidden');
+    function updateCloudSyncButton() {
+      var button = document.getElementById('cloudSyncButton');
+      if (!button) return;
+      var isMerchant = APP_STATE.role === 'merchant' && !document.getElementById('appShell').classList.contains('hidden');
+      button.classList.toggle('hidden', !isMerchant);
+      button.textContent = cloudSyncReady ? '☁ Synced' : '☁ Sync across devices';
+      button.title = cloudSyncReady ? 'Cloud sync is connected' : 'Connect cloud sync for this merchant workspace';
+    }
+
+    function openCloudSyncSettings() {
+      if (APP_STATE.role !== 'merchant' || document.getElementById('appShell').classList.contains('hidden')) {
+        showToast('Sign in to your merchant account first.', true);
+        return;
+      }
+
+      var cloudConnected = cloudSyncReady && cloudUserId;
+      var content = '<div class="card-header"><span>Sync across devices</span><span style="cursor:pointer;font-size:18px;" onclick="closeModal()">×</span></div>' +
+        '<div class="card-body">' +
+          '<p style="margin:0 0 14px;font-size:13px;color:#64748b;line-height:1.5;">Sign in with the same cloud account in each browser to keep this workspace synchronized.</p>';
+
+      if (cloudConnected) {
+        content += '<p style="margin:0 0 16px;font-size:13px;">Connected as <strong>' + escapeHtml(cloudUserEmail || 'Cloud account') + '</strong>.</p>' +
+          '<button class="btn btn-red" onclick="signOutCloudAccount()">Disconnect cloud account</button>';
+      } else {
+        content += '<div class="input-group"><input id="cloudEmail" type="email" class="el-input" style="padding-left:12px;" placeholder="Email address" autocomplete="email" /></div>' +
+          '<div class="input-group"><input id="cloudPassword" type="password" class="el-input" style="padding-left:12px;" placeholder="Password (minimum 8 characters)" autocomplete="current-password" /></div>' +
+          '<button class="el-btn el-btn-primary" onclick="signInCloudAccount()">Sign in</button>' +
+          '<button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="createCloudAccount()">Create cloud account</button>';
+      }
+      content += '<div id="cloudAuthStatus" style="min-height:18px;margin-top:12px;text-align:center;font-size:12.5px;"></div>' +
+        '<button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="closeModal()">Close</button></div>';
+      document.getElementById('modalContent').innerHTML = content;
+      document.getElementById('modalBackdrop').classList.remove('hidden');
     }
 
     function showAppLogin() {
-      var cloudCard = document.getElementById('cloudAuthCard');
-      if (cloudCard) cloudCard.classList.add('hidden');
       document.getElementById('loginStepCard').classList.remove('hidden');
     }
 
@@ -2010,15 +2010,20 @@
       if (!user) {
         cloudSyncReady = false;
         cloudUserId = '';
+        cloudUserEmail = '';
         cloudConnectingUserId = '';
-        document.getElementById('appShell').classList.add('hidden');
-        document.getElementById('cashierPage').classList.add('hidden');
-        document.getElementById('authScreen').classList.remove('hidden');
         if (cloudStateChannel && cloudClient) {
           await cloudClient.removeChannel(cloudStateChannel);
           cloudStateChannel = null;
         }
-        showAppLogin();
+        if (document.getElementById('appShell').classList.contains('hidden')) {
+          document.getElementById('cashierPage').classList.add('hidden');
+          document.getElementById('authScreen').classList.remove('hidden');
+          showAppLogin();
+        } else {
+          if (document.getElementById('cloudAuthStatus')) closeModal();
+          updateCloudSyncButton();
+        }
         return;
       }
       if (cloudSyncReady && cloudUserId === user.id) return;
@@ -2026,6 +2031,7 @@
 
       cloudSyncReady = false;
       cloudUserId = user.id;
+      cloudUserEmail = user.email || '';
       cloudConnectingUserId = user.id;
       setCloudAuthMessage('Loading your cloud data…', false);
       try {
@@ -2060,18 +2066,27 @@
 
         cloudSyncReady = true;
         cloudConnectingUserId = '';
-        showAppLogin();
+        if (document.getElementById('appShell').classList.contains('hidden')) {
+          showAppLogin();
+        } else {
+          if (document.getElementById('cloudAuthStatus')) closeModal();
+          showToast('Cloud sync connected. This workspace is now shared across browsers.');
+        }
+        updateCloudSyncButton();
         setCloudAuthMessage('', false);
         await subscribeToCloudState(user.id);
       } catch (error) {
         cloudConnectingUserId = '';
         cloudUserId = '';
+        cloudUserEmail = '';
+        cloudSyncReady = false;
         console.error('Unable to initialize TB PAY cloud sync.', error);
         setCloudAuthMessage(
           'Cloud setup failed. Run backend/supabase-sync.sql in Supabase SQL Editor, then try again.',
           true
         );
-        showCloudLogin();
+        updateCloudSyncButton();
+        if (document.getElementById('appShell').classList.contains('hidden')) showAppLogin();
       }
     }
 
@@ -2102,7 +2117,10 @@
     }
 
     async function signInCloudAccount() {
-      if (!cloudClient) return;
+      if (!cloudClient) {
+        setCloudAuthMessage('Cloud service is not ready. Refresh the page and try again.', true);
+        return;
+      }
       var email = (document.getElementById('cloudEmail').value || '').trim();
       var password = document.getElementById('cloudPassword').value || '';
       if (!email || !password) {
@@ -2119,7 +2137,10 @@
     }
 
     async function createCloudAccount() {
-      if (!cloudClient) return;
+      if (!cloudClient) {
+        setCloudAuthMessage('Cloud service is not ready. Refresh the page and try again.', true);
+        return;
+      }
       var email = (document.getElementById('cloudEmail').value || '').trim();
       var password = document.getElementById('cloudPassword').value || '';
       if (!email || password.length < 8) {
@@ -2151,6 +2172,9 @@
       if (result.error) {
         console.error('Unable to sign out of Supabase.', result.error);
         showToast('Cloud sign-out failed. Close this browser on shared devices.', true);
+      } else {
+        cloudUserEmail = '';
+        updateCloudSyncButton();
       }
     }
 
@@ -2492,6 +2516,7 @@
 
         renderShell();
         renderAllBackgrounds();
+        updateCloudSyncButton();
 
         if (APP_STATE.role === 'admin') {
           try {
