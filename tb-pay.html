@@ -1425,7 +1425,7 @@
     var UTR_ALERT_KEY = 'TBPAY_UTR_LIVE_EVENT';
     var cloudClient = null;
     var cloudUserId = '';
-    var cloudUserEmail = '';
+    var cloudMerchantId = '';
     var cloudSyncReady = false;
     var cloudLastUpdatedAt = '';
     var cloudSaveQueue = Promise.resolve();
@@ -1932,7 +1932,7 @@
           '<p style="margin:0 0 14px;font-size:13px;color:#64748b;line-height:1.5;">Data sync uses your Merchant ID and login password. Sign in with the same credentials in each browser.</p>';
 
       if (cloudConnected) {
-        content += '<p style="margin:0 0 16px;font-size:13px;">Connected as <strong>' + escapeHtml(cloudUserEmail || 'Cloud account') + '</strong>.</p>' +
+        content += '<p style="margin:0 0 16px;font-size:13px;">Connected Merchant ID <strong class="tabular-nums">' + escapeHtml(cloudMerchantId || APP_STATE.currentUserId) + '</strong>.</p>' +
           '<button class="btn btn-red" onclick="signOutCloudAccount()">Disconnect cloud account</button>';
       } else {
         content += '<p style="margin:0 0 12px;font-size:13px;">Merchant <strong class="tabular-nums">' + escapeHtml(APP_STATE.currentUserId) + '</strong> is not connected.</p>' +
@@ -2009,7 +2009,7 @@
       if (!user) {
         cloudSyncReady = false;
         cloudUserId = '';
-        cloudUserEmail = '';
+        cloudMerchantId = '';
         cloudConnectingUserId = '';
         if (cloudStateChannel && cloudClient) {
           await cloudClient.removeChannel(cloudStateChannel);
@@ -2030,7 +2030,7 @@
 
       cloudSyncReady = false;
       cloudUserId = user.id;
-      cloudUserEmail = user.email || '';
+      cloudMerchantId = (user.user_metadata && user.user_metadata.merchant_id) || APP_STATE.currentUserId || '';
       cloudConnectingUserId = user.id;
       setCloudAuthMessage('Loading your cloud data…', false);
       try {
@@ -2077,7 +2077,7 @@
       } catch (error) {
         cloudConnectingUserId = '';
         cloudUserId = '';
-        cloudUserEmail = '';
+        cloudMerchantId = '';
         cloudSyncReady = false;
         console.error('Unable to initialize TB PAY cloud sync.', error);
         setCloudAuthMessage(
@@ -2123,7 +2123,7 @@
       return connectCurrentMerchantCloudSync();
     }
 
-    function merchantCloudEmail(merchantId) {
+    function merchantCloudAuthUsername(merchantId) {
       return 'merchant-' + encodeURIComponent(String(merchantId)).replace(/%/g, '') + '@tbpay.local';
     }
 
@@ -2149,16 +2149,16 @@
       }
 
       setCloudAuthMessage('Connecting Merchant ID ' + merchant.id + '…', false);
-      var email = merchantCloudEmail(merchant.id);
+      var authUsername = merchantCloudAuthUsername(merchant.id);
       try {
-        var signIn = await cloudClient.auth.signInWithPassword({ email: email, password: String(password) });
+        var signIn = await cloudClient.auth.signInWithPassword({ email: authUsername, password: String(password) });
         if (!signIn.error) {
           pendingMerchantCloudPassword = '';
           return;
         }
 
         var signUp = await cloudClient.auth.signUp({
-          email: email,
+          email: authUsername,
           password: String(password),
           options: {
             data: { merchant_id: merchant.id }
@@ -2169,7 +2169,8 @@
           return;
         }
         if (!signUp.data.session) {
-          setCloudAuthMessage('Email confirmation is enabled in Supabase. Disable email confirmations to use Merchant ID/password sync.', true);
+          setCloudAuthMessage('Cloud sync setup incomplete. Ask the administrator to disable account confirmation in Supabase.', true);
+          showToast('Cloud sync setup incomplete. Account confirmation must be disabled in Supabase.', true);
           return;
         }
         pendingMerchantCloudPassword = '';
@@ -2187,7 +2188,7 @@
         console.error('Unable to sign out of Supabase.', result.error);
         showToast('Cloud sign-out failed. Close this browser on shared devices.', true);
       } else {
-        cloudUserEmail = '';
+        cloudMerchantId = '';
         updateCloudSyncButton();
       }
     }
