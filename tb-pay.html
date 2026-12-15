@@ -1431,6 +1431,7 @@
     var cloudSaveQueue = Promise.resolve();
     var cloudStateChannel = null;
     var cloudConnectingUserId = '';
+    var pendingMerchantCloudPassword = '';
     var lastHandledUtrEventId = '';
     var tbPayChannel = null;
     try {
@@ -1928,16 +1929,14 @@
       var cloudConnected = cloudSyncReady && cloudUserId;
       var content = '<div class="card-header"><span>Sync across devices</span><span style="cursor:pointer;font-size:18px;" onclick="closeModal()">×</span></div>' +
         '<div class="card-body">' +
-          '<p style="margin:0 0 14px;font-size:13px;color:#64748b;line-height:1.5;">Sign in with the same cloud account in each browser to keep this workspace synchronized.</p>';
+          '<p style="margin:0 0 14px;font-size:13px;color:#64748b;line-height:1.5;">Data sync uses your Merchant ID and login password. Sign in with the same credentials in each browser.</p>';
 
       if (cloudConnected) {
         content += '<p style="margin:0 0 16px;font-size:13px;">Connected as <strong>' + escapeHtml(cloudUserEmail || 'Cloud account') + '</strong>.</p>' +
           '<button class="btn btn-red" onclick="signOutCloudAccount()">Disconnect cloud account</button>';
       } else {
-        content += '<div class="input-group"><input id="cloudEmail" type="email" class="el-input" style="padding-left:12px;" placeholder="Email address" autocomplete="email" /></div>' +
-          '<div class="input-group"><input id="cloudPassword" type="password" class="el-input" style="padding-left:12px;" placeholder="Password (minimum 8 characters)" autocomplete="current-password" /></div>' +
-          '<button class="el-btn el-btn-primary" onclick="signInCloudAccount()">Sign in</button>' +
-          '<button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="createCloudAccount()">Create cloud account</button>';
+        content += '<p style="margin:0 0 12px;font-size:13px;">Merchant <strong class="tabular-nums">' + escapeHtml(APP_STATE.currentUserId) + '</strong> is not connected.</p>' +
+          '<button class="el-btn el-btn-primary" onclick="connectCurrentMerchantCloudSync()">Connect this merchant</button>';
       }
       content += '<div id="cloudAuthStatus" style="min-height:18px;margin-top:12px;text-align:center;font-size:12.5px;"></div>' +
         '<button class="el-btn el-btn-secondary" style="margin-top:10px;" onclick="closeModal()">Close</button></div>';
@@ -2117,50 +2116,65 @@
     }
 
     async function signInCloudAccount() {
-      if (!cloudClient) {
-        setCloudAuthMessage('Cloud service is not ready. Refresh the page and try again.', true);
-        return;
-      }
-      var email = (document.getElementById('cloudEmail').value || '').trim();
-      var password = document.getElementById('cloudPassword').value || '';
-      if (!email || !password) {
-        setCloudAuthMessage('Enter your cloud account email and password.', true);
-        return;
-      }
-      setCloudAuthMessage('Signing in…', false);
-      try {
-        var result = await cloudClient.auth.signInWithPassword({ email: email, password: password });
-        if (result.error) setCloudAuthMessage(result.error.message, true);
-      } catch (error) {
-        setCloudAuthMessage('Cloud sign-in failed: ' + error.message, true);
-      }
+      return connectCurrentMerchantCloudSync();
     }
 
     async function createCloudAccount() {
+      return connectCurrentMerchantCloudSync();
+    }
+
+    function merchantCloudEmail(merchantId) {
+      return 'merchant-' + encodeURIComponent(String(merchantId)).replace(/%/g, '') + '@tbpay.local';
+    }
+
+    async function connectCurrentMerchantCloudSync() {
       if (!cloudClient) {
         setCloudAuthMessage('Cloud service is not ready. Refresh the page and try again.', true);
         return;
       }
-      var email = (document.getElementById('cloudEmail').value || '').trim();
-      var password = document.getElementById('cloudPassword').value || '';
-      if (!email || password.length < 8) {
-        setCloudAuthMessage('Enter an email and a password of at least 8 characters.', true);
+      if (APP_STATE.role !== 'merchant') {
+        setCloudAuthMessage('Merchant login is required for cloud sync.', true);
         return;
       }
-      setCloudAuthMessage('Creating your cloud account…', false);
+
+      var merchant = getCurrentMerchant();
+      if (!merchant) {
+        setCloudAuthMessage('Merchant account was not found.', true);
+        return;
+      }
+      var password = pendingMerchantCloudPassword || merchant.password;
+      if (!password || password === '••••••••••' || String(password).length < 6) {
+        setCloudAuthMessage('The merchant login password must have at least 6 characters.', true);
+        return;
+      }
+
+      setCloudAuthMessage('Connecting Merchant ID ' + merchant.id + '…', false);
+      var email = merchantCloudEmail(merchant.id);
       try {
-        var result = await cloudClient.auth.signUp({
-          email: email,
-          password: password,
-          options: { emailRedirectTo: window.location.href.split('#')[0] }
-        });
-        if (result.error) {
-          setCloudAuthMessage(result.error.message, true);
-        } else if (!result.data.session) {
-          setCloudAuthMessage('Check your email to confirm the account, then return here and sign in.', false);
+        var signIn = await cloudClient.auth.signInWithPassword({ email: email, password: String(password) });
+        if (!signIn.error) {
+          pendingMerchantCloudPassword = '';
+          return;
         }
+
+        var signUp = await cloudClient.auth.signUp({
+          email: email,
+          password: String(password),
+          options: {
+            data: { merchant_id: merchant.id }
+          }
+        });
+        if (signUp.error) {
+          setCloudAuthMessage(signUp.error.message, true);
+          return;
+        }
+        if (!signUp.data.session) {
+          setCloudAuthMessage('Email confirmation is enabled in Supabase. Disable email confirmations to use Merchant ID/password sync.', true);
+          return;
+        }
+        pendingMerchantCloudPassword = '';
       } catch (error) {
-        setCloudAuthMessage('Cloud account creation failed: ' + error.message, true);
+        setCloudAuthMessage('Merchant cloud sync failed: ' + error.message, true);
       }
     }
 
@@ -2517,6 +2531,9 @@
         renderShell();
         renderAllBackgrounds();
         updateCloudSyncButton();
+        if (APP_STATE.role === 'merchant') {
+          connectCurrentMerchantCloudSync();
+        }
 
         if (APP_STATE.role === 'admin') {
           try {
@@ -2601,6 +2618,7 @@
         return;
       }
 
+      pendingMerchantCloudPassword = passVal;
       pendingLoginRole = 'merchant';
       pendingUserId = foundMerchant.id;
 
@@ -2733,6 +2751,7 @@
         if (luEl) luEl.value = '';
         if (lpEl) lpEl.value = '';
       } catch (e) {}
+      pendingMerchantCloudPassword = '';
       backToLoginStep();
       renderAllBackgrounds();
       showToast('Signed out');
@@ -3992,8 +4011,8 @@
         showToast('Current login password is incorrect', true);
         return;
       }
-      if (newVal.length < 4) {
-        showToast('New login password must be at least 4 characters', true);
+      if (newVal.length < 6) {
+        showToast('New login password must be at least 6 characters', true);
         return;
       }
       if (newVal !== confVal) {
@@ -4004,6 +4023,11 @@
       m.password = newVal;
       recordActivity('Password Changed', m.id, m.balance, m.balance, { credential: 'login' });
       savePersistedState();
+      if (cloudClient && cloudSyncReady) {
+        cloudClient.auth.updateUser({ password: newVal }).catch(function (error) {
+          console.error('Unable to update the cloud login password.', error);
+        });
+      }
       showToast('Login password updated & synced to directory');
       renderViewportContent();
     }
